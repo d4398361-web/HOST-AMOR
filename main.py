@@ -131,10 +131,8 @@ rate_limiter = RateLimiter()
 # ============================================
 # Google & Discord OAuth
 # ============================================
-GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "384112659919-khoa42an789mirm3hq4ujk852usr8mms.apps.googleusercontent.com")
-GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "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")
-DISCORD_CLIENT_ID = os.environ.get("DISCORD_CLIENT_ID", "")
-DISCORD_CLIENT_SECRET = os.environ.get("DISCORD_CLIENT_SECRET", "")
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "384112659919-f7d7vgbhiu0ftl4dk369ev2re311peur.apps.googleusercontent.com")
+GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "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")
 OAUTH_REDIRECT_BASE = os.environ.get("OAUTH_REDIRECT_BASE", "").strip().rstrip("/")
 AD_FILE = "ad_config.json"
 
