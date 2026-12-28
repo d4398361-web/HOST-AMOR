@@ -1,4 +1,5 @@
 import os
+import re
 # read settings (API key etc.) from .env before other modules load
 if os.path.exists('.env'):
     with open('.env', encoding='utf-8') as _f:
@@ -2017,14 +2018,21 @@ def api_delete_file(server_id):
 def api_upload(server_id):
     if not require_server_access(server_id):
         return jsonify({'error': 'Unauthorized'}), 403
-    if 'file' not in request.files: return jsonify({'error': 'No file'}), 400
+    files = [f for f in request.files.getlist('file') if f and f.filename]
+    if not files: return jsonify({'error': 'No file'}), 400
     folder = request.form.get('folder', '')
-    file = request.files['file']
-    target = safe_join_server(server_id, folder, file.filename)
-    if not target or os.path.isdir(target): return jsonify({'error': 'Invalid path'}), 400
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    file.save(target)
-    return jsonify({'success': True})
+    saved, failed = 0, []
+    for file in files:
+        target = safe_join_server(server_id, folder, file.filename)
+        if not target or os.path.isdir(target):
+            failed.append(file.filename); continue
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            file.save(target); saved += 1
+        except OSError as e:
+            print(f'[upload] {e}'); failed.append(file.filename)
+    if failed: return jsonify({'error': 'Failed: ' + ', '.join(failed[:5]), 'saved': saved}), 400
+    return jsonify({'success': True, 'saved': saved})
 
 @app.route('/api/create_folder/<server_id>', methods=['POST'])
 def api_create_folder(server_id):
@@ -2534,7 +2542,34 @@ def start_telegram_polling():
     _TG_POLLING_STARTED = True
     threading.Thread(target=telegram_polling_loop, daemon=True).start()
 
-assistant.init(app)
+_SECRET = re.compile(r'\d{8,10}:[\w-]{35}|AIza[\w-]{30,}|sk-[\w-]{20,}|gh[pousr]_\w{30,}|((?:token|secret|password|api_?key)["\']?\s*[:=]\s*)["\'][^"\']{6,}["\']', re.I)
+
+def ai_project_context(server_id, question):
+    if not server_id or not re.fullmatch(r'[\w-]+', server_id) or not require_server_access(server_id):
+        return ''
+    root = safe_join_server(server_id)
+    if not root or not os.path.isdir(root): return ''
+    names = []
+    for d, dirs, fs in os.walk(root):
+        dirs[:] = [x for x in dirs if not x.startswith('.') and x not in ('node_modules', '__pycache__', 'venv')]
+        names += [os.path.relpath(os.path.join(d, f), root) for f in fs]
+        if len(names) > 200: break
+    code = ('.py', '.js', '.ts', '.json', '.html', '.css', '.txt', '.java', '.php')
+    wanted = sorted((n for n in names if n.endswith(code) and os.path.basename(n) not in ('key.txt', 'users.json', 'credentials.json')),
+                    key=lambda n: (os.path.basename(n) not in question, n.count(os.sep), not n.endswith(('.py', '.js'))))
+    def read(n, limit, tail=False):
+        p = safe_join_server(server_id, n)
+        if not p or not os.path.isfile(p): return ''
+        with open(p, 'rb') as fh:
+            if tail: fh.seek(max(0, os.path.getsize(p) - limit))
+            t = fh.read(limit).decode('utf-8', 'replace')
+        return _SECRET.sub(lambda m: (m.group(1) or '') + '"***"', t)
+    out = 'FILES: ' + ', '.join(names[:100]) + '\n\nCONSOLE (last lines):\n' + read('output.log', 4000, True)
+    for n in wanted[:6]:
+        out += f'\n\n--- {n} ---\n' + read(n, 12000)
+    return out[:40000]
+
+assistant.init(app, ai_project_context)
 ai_detect.init(app, require_server_access, get_server_dir, _update_server, get_server_by_id, start_server, stop_bot_process)
 
 if __name__ == '__main__':
