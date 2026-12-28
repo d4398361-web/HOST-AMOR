@@ -1,6 +1,13 @@
-import vps_module, assistant
-load_vps_orders = vps_module.load_orders
-save_vps_orders = vps_module.save_orders
+import os
+# read settings (API key etc.) from .env before other modules load
+if os.path.exists('.env'):
+    with open('.env', encoding='utf-8') as _f:
+        for _l in _f:
+            _k, _s, _v = _l.strip().partition('=')
+            if _s and not _k.startswith('#'):
+                os.environ.setdefault(_k.strip(), _v.strip().strip('"'))
+import assistant
+import ai_detect
 from flask import Flask, render_template, request, redirect, url_for, session, jsonify
 import json
 import os
@@ -76,6 +83,15 @@ def send_telegram_notification(message, chat_id=None):
 # ============================================
 # রেট লিমিট
 # ============================================
+
+def ask_contact(chat_id):
+    try:
+        requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", timeout=10, json={
+            "chat_id": chat_id, "text": "لتأكيد رقمك اضغط الزر بالأسفل 👇",
+            "reply_markup": {"keyboard": [[{"text": "📱 مشاركة رقمي", "request_contact": True}]],
+                             "resize_keyboard": True, "one_time_keyboard": True}})
+    except Exception as e:
+        print(f"Telegram contact error: {e}")
 
 class RateLimiter:
     def check_rate(self, server_id, limit_percent):
@@ -235,12 +251,6 @@ def user_owns_server(server_id):
         return True
     if session.get('role') != 'user' or not session.get('user'):
         return False
-    _ws, _wu = get_server_by_id(server_id)
-    if _ws and _ws.get('kind') == 'vps':
-        if _wu != session.get('user'):
-            return False
-        _o = next((x for x in load_vps_orders() if x.get('id') == _ws.get('vps_id')), None)
-        return bool(_o and _o.get('status') == 'Active')
     if session.get('current_server_id') == server_id:
         return True
     server, uname = get_server_by_id(server_id)
@@ -275,7 +285,7 @@ BLOCKED_NAMES = {
 
 LOGIN_ATTEMPTS = {}  # ip -> [timestamps]
 PHONE_OTPS = {}  # phone_norm -> {code, exp, purpose}
-PHONE_TG_FILE = "phone_telegram_links.json"
+PHONE_TG_FILE = "phone_telegram_verified.json"
 TG_USERS_FILE = "telegram_users.json"  # chat_id -> info
 
 def load_phone_tg():
@@ -375,6 +385,9 @@ def flatten_project_root(server_dir):
     shutil.rmtree(tmp, ignore_errors=True)
     return label
 
+RUNNERS = {'.rb': ['ruby'], '.go': ['go', 'run'], '.java': ['java'], '.jar': ['java', '-jar'],
+           '.pl': ['perl'], '.lua': ['lua'], '.r': ['Rscript'], '.dart': ['dart', 'run']}
+
 def detect_project(server_dir):
     """Returns {'type','main','req'} by inspecting the files. Order: Node, Python, PHP, static HTML, loose JS."""
     def has(n):
@@ -415,6 +428,9 @@ def detect_project(server_dir):
                 return {'type': 'node', 'main': fn, 'req': ''}
             if fl.endswith('.sh'):
                 return {'type': 'shell', 'main': fn, 'req': ''}
+            ext = os.path.splitext(fl)[1]
+            if ext in RUNNERS:
+                return {'type': RUNNERS[ext][0], 'main': fn, 'req': ''}
     except Exception:
         pass
     return {'type': 'python', 'main': 'main.py', 'req': 'requirements.txt'}
@@ -469,6 +485,23 @@ def build_run_command(server_id, server_dir, main_path, main_file, log, ts):
             return None, 'bash is not available on this machine'
         log(f"[{ts()}] Run: bash {main_file}")
         return [bash, main_path], None
+    if ext in RUNNERS:
+        exe = shutil.which(RUNNERS[ext][0])
+        if not exe:
+            return None, f'{RUNNERS[ext][0]} is not installed on this machine'
+        log(f"[{ts()}] Run: {' '.join(RUNNERS[ext])} {main_file}")
+        return [exe, *RUNNERS[ext][1:], main_path], None
+    if ext in ('.c', '.cpp', '.cc', '.rs'):
+        tool = shutil.which({'.c': 'gcc', '.rs': 'rustc'}.get(ext, 'g++'))
+        if not tool:
+            return None, 'Compiler is not installed on this machine'
+        binary = os.path.join(server_dir, '.app.exe' if os.name == 'nt' else '.app.bin')
+        log(f"[{ts()}] Compiling {main_file}")
+        r = subprocess.run([tool, main_path, '-o', binary], capture_output=True, text=True, timeout=300)
+        if r.returncode:
+            log(r.stderr[-3000:])
+            return None, 'Compile failed, see the console'
+        return [binary], None
     log(f"[{ts()}] Run: python {main_file}")
     log(f"[{ts()}] Python {sys.version.split()[0]}")
     return [sys.executable, main_path], None
@@ -653,6 +686,8 @@ def run_bot(server_id, main_file='main.py', requirements_file='requirements.txt'
     try:
         main_path_abs = os.path.abspath(main_path)
         env = os.environ.copy()
+        for _secret in ('AI_API_KEY', 'OPENAI_API_KEY', 'SECRET_KEY', 'TELEGRAM_BOT_TOKEN', 'GOOGLE_CLIENT_SECRET', 'DISCORD_CLIENT_SECRET', 'CREATE_API_KEY'):
+            env.pop(_secret, None)
         env['PYTHONIOENCODING'] = 'utf-8'
         env['PYTHONUNBUFFERED'] = '1'
         if os.path.isdir(os.path.join(server_dir, '.pylibs')):
@@ -816,6 +851,9 @@ def format_bytes(kb):
 
 @app.route('/api/create', methods=['GET'])
 def api_create_server():
+    key = os.environ.get('CREATE_API_KEY')
+    if session.get('role') != 'admin' and not (key and request.args.get('key') == key):
+        return jsonify({'status': 'error', 'message': 'Unauthorized'}), 403
     username = request.args.get('username', '').strip()
     password = request.args.get('password', '').strip()
     server_type = request.args.get('type', 'python').strip()
@@ -913,11 +951,11 @@ def api_create_server():
 
 @app.route('/')
 def index():
-    return render_template('landing.html', vps_plans=vps_module.get_plans(), cfg=vps_module.get_cfg())
+    return render_template('landing.html')
 
 @app.route('/landing')
 def landing():
-    return render_template('landing.html', vps_plans=vps_module.get_plans(), cfg=vps_module.get_cfg())
+    return render_template('landing.html')
 
 def normalize_phone(phone=None, *args, **kwargs):
     """توحيد شكل رقم الهاتف للمقارنة — آمن لو اتنادى بدون معامل.
@@ -946,7 +984,7 @@ def phones_match(a, b):
     a, b = normalize_phone(a), normalize_phone(b)
     if not a or not b or len(a) < 8 or len(b) < 8:
         return False
-    return a == b or a.endswith(b[-9:]) or b.endswith(a[-9:])
+    return a == b
 
 def find_user_by_login(login_id, users):
     """بحث باليوزر أو البريد أو رقم الهاتف"""
@@ -982,22 +1020,13 @@ def session_login_user(uname, udata):
         session['user'] = 'admin'
         session['role'] = 'admin'
         return redirect(url_for('admin_dashboard'))
-    try:
-        notify_vps_login(uname, udata)
-    except Exception:
-        pass
     servers = udata.get('servers') or []
     active = None
     for s in servers:
-        if isinstance(s, dict) and s.get('server_id') and s.get('kind') != 'vps':
+        if isinstance(s, dict) and s.get('server_id'):
             active = s
             break
     if not active:
-        if udata.get('vps_only') or any(isinstance(x, dict) and x.get('kind') == 'vps' for x in servers):
-            session['user'] = uname
-            session['role'] = 'user'
-            session.pop('current_server_id', None)
-            return redirect('/vps/panel')
         return None  # caller handles error
     sid = active['server_id']
     session['user'] = uname
@@ -1086,7 +1115,7 @@ def api_phone_send_otp():
         return jsonify({
             'ok': False,
             'error': (
-                'افتح بوت تيليجرام @AmorffBOT واضغط /start ثم أرسل رقمك هكذا:\n'
+                'افتح بوت تيليجرام @AmorffBOT واضغط /start ثم زر "مشاركة رقمي" للرقم:\n'
                 '+20' + (phone_n[2:] if phone_n.startswith('20') else phone_n)
             ),
             'need_bind': True
@@ -1109,6 +1138,9 @@ def api_phone_verify_otp():
     if not entry or time.time() > entry.get('exp', 0):
         return jsonify({'ok': False, 'error': 'The code has expired or does not exist. Request a new one.'}), 400
     if str(entry.get('code')) != str(code):
+        entry['tries'] = entry.get('tries', 0) + 1
+        if entry['tries'] >= 5:
+            PHONE_OTPS.pop(phone_n, None)
         return jsonify({'ok': False, 'error': 'Incorrect verification code'}), 400
     users = load_users()
     uname, udata = find_user_by_login(phone_n, users)
@@ -1277,8 +1309,6 @@ def server_home(server_id):
         return redirect(url_for('server_login', server_id=server_id))
     
     _hs, _hu = get_server_by_id(server_id)
-    if _hs and _hs.get('kind') == 'vps':
-        return redirect('/vps/panel')
     valid, result = check_server_valid(server_id)
     if not valid:
         session.clear()
@@ -1495,7 +1525,7 @@ def telegram_webhook():
                     chat_id=chat_id
                 )
             else:
-                send_telegram_notification(USER_BOT_HELP, chat_id=chat_id)
+                ask_contact(chat_id)
             return jsonify({'status': 'ok'})
 
         def _do_bind_phone(raw_phone, chat_id):
@@ -1519,24 +1549,17 @@ def telegram_webhook():
             )
             return True
 
-        if text.startswith('/bind'):
-            parts = text.split(None, 1)
-            if len(parts) < 2:
-                send_telegram_notification(
-                    "استخدم:\n<code>/bind +2010XXXXXXXXX</code>\nأو أرسل الرقم مباشرة مثل:\n<code>+201012345678</code>",
-                    chat_id=chat_id
-                )
-                return jsonify({'status': 'ok'})
-            _do_bind_phone(parts[1], chat_id)
+        # الربط الحقيقي: زر مشاركة جهة الاتصال، والرقم لازم يكون رقم صاحب الحساب نفسه
+        contact = message.get('contact')
+        if contact:
+            if contact.get('user_id') == (message.get('from') or {}).get('id') and chat.get('type') == 'private':
+                _do_bind_phone(contact.get('phone_number'), chat_id)
+            else:
+                send_telegram_notification("❌ لازم تشارك رقمك أنت من الزر.", chat_id=chat_id)
             return jsonify({'status': 'ok'})
-
-        # ربط بدون أمر: المستخدم يرسل الرقم فقط (+20... أو 01... أو 20...)
-        _maybe_phone = text.replace(' ', '')
-        if (_maybe_phone.startswith('+') or _maybe_phone.startswith('01') or _maybe_phone.startswith('20')) and any(c.isdigit() for c in _maybe_phone):
-            digits_only = ''.join(ch for ch in _maybe_phone if ch.isdigit())
-            if len(digits_only) >= 10:
-                _do_bind_phone(_maybe_phone, chat_id)
-                return jsonify({'status': 'ok'})
+        if text.startswith('/bind') or (text.startswith('/start') is False and text.replace(' ', '').lstrip('+').isdigit()):
+            ask_contact(chat_id)
+            return jsonify({'status': 'ok'})
 
         if text.startswith('/unlink'):
             links = load_phone_tg()
@@ -1718,8 +1741,6 @@ def api_command():
     if not server_id or not require_server_access(server_id):
         return jsonify({'status': 'error', 'msg': 'Unauthorized'}), 403
     _cs, _cu = get_server_by_id(server_id)
-    if _cs and _cs.get('kind') == 'vps':
-        return jsonify({'status': 'error', 'msg': 'Use the VPS terminal'}), 403
     banned = ['rm -rf /', 'mkfs', 'shutdown', 'reboot', 'dd if=', ':(){']
     if any(b in (cmd or '') for b in banned):
         return jsonify({'status': 'error', 'msg': 'Command blocked'}), 400
@@ -2176,8 +2197,8 @@ def api_download(server_id):
     if not require_server_access(server_id):
         return jsonify({'error': 'Unauthorized'}), 403
     filename = request.args.get('filename', '')
-    path = os.path.join(get_server_dir(server_id), filename)
-    if os.path.isfile(path) and os.path.abspath(path).startswith(os.path.abspath(get_server_dir(server_id))):
+    path = safe_join_server(server_id, filename)
+    if path and os.path.isfile(path):
         from flask import send_file
         return send_file(path, as_attachment=True)
     return jsonify({'error': 'Not found'}), 404
@@ -2402,523 +2423,15 @@ def serve_user_site(server_id, filepath='index.html'):
     return send_from_directory(os.path.dirname(target), os.path.basename(target))
 
 # ============================================
-# VPS ADMIN PANEL + CUSTOMER VPS ACCOUNTS
-# ============================================
-VPS_STATUSES = ['Pending', 'Active', 'Suspended', 'Cancelled']
-
 def is_admin_session():
     return session.get('role') == 'admin' and session.get('user') in ('admin', 'AMOR')
-
-@app.route('/vps')
-def vps_page():
-    cfg = vps_module.get_cfg()
-    mine = []
-    if session.get('user'):
-        mine = [_vps_public(o) for o in load_vps_orders() if o.get('user') == session.get('user')][::-1]
-    return render_template('vps.html', vps_plans=vps_module.get_plans(), vps_os=cfg['os'], vps_regions=cfg['regions'], my_orders=mine)
-
-@app.route('/api/vps/order', methods=['POST'])
-def api_vps_order():
-    if not session.get('user'):
-        return jsonify({'ok': False, 'error': 'Please sign in to order a VPS.'}), 401
-    if not check_login_rate():
-        return jsonify({'ok': False, 'error': 'Too many attempts. Please try again later.'}), 429
-    d = request.get_json(silent=True) or {}
-    cfg = vps_module.get_cfg()
-    plan = next((p for p in vps_module.get_plans() if p['id'] == d.get('plan')), None)
-    name = str(d.get('name', '')).strip()[:80]
-    email = str(d.get('email', '')).strip()[:120]
-    contact = str(d.get('contact', '')).strip()[:80]
-    os_name = d.get('os'); region = d.get('region'); cycle = str(d.get('cycle', '1'))
-    if not plan or os_name not in cfg['os'] or region not in cfg['regions'] or cycle not in cfg['cycles']:
-        return jsonify({'ok': False, 'error': 'Please choose a plan, an operating system and a location.'}), 400
-    if not name or '@' not in email or not contact:
-        return jsonify({'ok': False, 'error': 'Please fill in your name, a valid email and a contact.'}), 400
-    months = int(cycle)
-    total = round(plan['price'] * months * cfg['cycles'][cycle], 2)
-    order_id = 'VPS-' + ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
-    order = {'id': order_id, 'user': session.get('user') or '', 'name': name, 'email': email, 'contact': contact,
-             'plan': plan['id'], 'plan_name': plan['name'], 'os': os_name, 'region': region, 'months': months,
-             'total': total, 'note': str(d.get('note', ''))[:300], 'status': 'Pending', 'created': str(datetime.now()),
-             'ip': '', 'ssh_user': '', 'ssh_pass': '', 'hostname': '', 'expires': ''}
-    orders = load_vps_orders(); orders.append(order); save_vps_orders(orders)
-    try:
-        send_telegram_notification(
-            f"🖥 <b>New VPS request</b>\n🆔 <code>{order_id}</code>\n📦 {plan['name']} ({plan['cpu']} vCPU / {plan['ram']} GB / {plan['disk']} GB)\n"
-            f"💿 {os_name} · 📍 {region}\n⏱ {months} mo · 💵 ${total}\n👤 {name}\n📧 {email}\n📞 {contact}")
-    except Exception:
-        pass
-    return jsonify({'ok': True, 'order_id': order_id, 'total': total})
-
-def _vps_public(o):
-    """Customer view of an order: credentials only when the service is active."""
-    d = dict(o)
-    if d.get('status') != 'Active':
-        d['ip'] = d['ssh_user'] = d['ssh_pass'] = ''
-    return d
-
-def _vps_clean(d, order=None):
-    """Validate/normalise editable fields coming from the admin panel."""
-    out = {}
-    if 'plan' in d:
-        plan = next((p for p in vps_module.get_plans() if p['id'] == d['plan']), None)
-        if not plan:
-            raise ValueError('Unknown plan')
-        out['plan'] = plan['id']; out['plan_name'] = plan['name']
-    if 'os' in d:
-        if d['os'] not in vps_module.get_cfg()['os']: raise ValueError('Unknown operating system')
-        out['os'] = d['os']
-    if 'region' in d:
-        if d['region'] not in vps_module.get_cfg()['regions']: raise ValueError('Unknown location')
-        out['region'] = d['region']
-    if 'status' in d:
-        if d['status'] not in VPS_STATUSES: raise ValueError('Unknown status')
-        out['status'] = d['status']
-    for k, n in (('name', 80), ('email', 120), ('contact', 80), ('ip', 64), ('ssh_user', 48),
-                 ('ssh_pass', 80), ('note', 300), ('expires', 20), ('hostname', 64)):
-        if k in d:
-            out[k] = str(d[k]).strip()[:n]
-    if 'months' in d:
-        out['months'] = max(1, min(36, int(d['months'])))
-    return out
-
-@app.route('/api/vpsadmin/create', methods=['POST'])
-def api_vpsadmin_create():
-    _err = vps_module.guard()
-    if _err: return _err
-    d = request.get_json(silent=True) or {}
-    try:
-        f = _vps_clean(d)
-        for req in ('plan', 'os', 'region'):
-            if req not in f: raise ValueError('Missing ' + req)
-        months = f.get('months', 1)
-        plan = next(p for p in vps_module.get_plans() if p['id'] == f['plan'])
-        customer = str(d.get('customer', '')).strip()
-        if not customer:
-            raise ValueError('Enter the customer username or email')
-    except (ValueError, TypeError) as e:
-        return jsonify({'ok': False, 'error': str(e)}), 400
-    users = load_users()
-    uname, udata = find_user_by_login(customer, users)
-    new_login = None
-    if not uname:
-        # create a VPS-only customer account
-        base = ''.join(c for c in customer.split('@')[0] if c.isalnum() or c in '_-')[:20] or 'client'
-        uname = base if base not in users else f'{base}{random.randint(100, 999)}'
-        new_login = generate_random_password(10)
-        users[uname] = {'password': new_login, 'role': 'user', 'email': customer if '@' in customer else f.get('email', ''),
-                        'phone': '', 'servers': [], 'vps_only': True, 'oauth': 'password'}
-        save_users(users)
-    cycle = str(months) if str(months) in vps_module.get_cfg()['cycles'] else '1'
-    total = round(plan['price'] * months * vps_module.get_cfg()['cycles'].get(cycle, 1.0), 2)
-    oid = 'VPS-' + ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
-    expires = f.get('expires') or (datetime.now() + timedelta(days=30 * months)).strftime('%Y-%m-%d')
-    order = {'id': oid, 'user': uname, 'name': f.get('name', uname), 'email': f.get('email') or (users.get(uname, {}).get('email') or ''),
-             'contact': f.get('contact', ''), 'plan': f['plan'], 'plan_name': f['plan_name'], 'os': f['os'], 'region': f['region'],
-             'months': months, 'total': total, 'note': f.get('note', ''), 'status': f.get('status', 'Active'),
-             'ip': f.get('ip', ''), 'ssh_user': f.get('ssh_user') or 'root', 'ssh_pass': f.get('ssh_pass') or generate_random_password(14),
-             'hostname': f.get('hostname', ''), 'expires': expires, 'created': str(datetime.now()), 'created_by': 'admin'}
-    orders = load_vps_orders(); orders.append(order); save_vps_orders(orders)
-    return jsonify({'ok': True, 'order': order, 'customer': uname, 'new_login_password': new_login})
-
-@app.route('/api/vpsadmin/update/<oid>', methods=['POST'])
-def api_vpsadmin_update(oid):
-    _err = vps_module.guard()
-    if _err: return _err
-    d = request.get_json(silent=True) or {}
-    orders = load_vps_orders()
-    for o in orders:
-        if o.get('id') == oid:
-            try:
-                o.update(_vps_clean(d))
-            except (ValueError, TypeError) as e:
-                return jsonify({'ok': False, 'error': str(e)}), 400
-            if d.get('clear_request'):
-                o.pop('request', None)
-            save_vps_orders(orders)
-            return jsonify({'ok': True, 'order': o})
-    return jsonify({'ok': False, 'error': 'Order not found'}), 404
-
-@app.route('/api/vpsadmin/delete/<oid>', methods=['POST'])
-def api_vpsadmin_delete(oid):
-    _err = vps_module.guard()
-    if _err: return _err
-    orders = load_vps_orders()
-    keep = [o for o in orders if o.get('id') != oid]
-    if len(keep) == len(orders):
-        return jsonify({'ok': False, 'error': 'Order not found'}), 404
-    save_vps_orders(keep)
-    return jsonify({'ok': True})
-
-@app.route('/api/vps/request/<oid>', methods=['POST'])
-def api_vps_request(oid):
-    """Customer asks for a reboot / reinstall / cancellation of their own VPS."""
-    if not session.get('user'):
-        return jsonify({'ok': False, 'error': 'Please sign in'}), 401
-    action = (request.get_json(silent=True) or {}).get('action')
-    if action not in ('reboot', 'reinstall', 'cancel'):
-        return jsonify({'ok': False, 'error': 'Invalid action'}), 400
-    orders = load_vps_orders()
-    for o in orders:
-        if o.get('id') == oid and o.get('user') == session.get('user'):
-            o['request'] = action
-            save_vps_orders(orders)
-            try:
-                send_telegram_notification(f"🛠 <b>VPS request</b>\n🆔 <code>{oid}</code>\n👤 {o.get('user')}\n⚙️ {action}")
-            except Exception:
-                pass
-            return jsonify({'ok': True})
-    return jsonify({'ok': False, 'error': 'Not found'}), 404
-
-@app.route('/vps/signup', methods=['GET', 'POST'])
-def vps_signup():
-    """Public registration for VPS customers (no hosting server is created)."""
-    if request.method == 'POST':
-        if not check_login_rate():
-            return render_template('vps_signup.html', error='Too many attempts. Please try again later.')
-        email = request.form.get('email', '').strip().lower()
-        username = request.form.get('username', '').strip()
-        password = request.form.get('password', '').strip()
-        if '@' not in email or '.' not in email.split('@')[-1]:
-            return render_template('vps_signup.html', error='Invalid email address')
-        if len(password) < 6:
-            return render_template('vps_signup.html', error='Password must be at least 6 characters')
-        username = ''.join(c for c in (username or email.split('@')[0]) if c.isalnum() or c in '_-')[:20]
-        if len(username) < 3:
-            return render_template('vps_signup.html', error='Username must be at least 3 characters')
-        users = load_users()
-        if username in users or username.lower() == 'admin':
-            return render_template('vps_signup.html', error='This username is already taken')
-        if any((u.get('email') or '').lower() == email for u in users.values() if isinstance(u, dict)):
-            return render_template('vps_signup.html', error='This email is already registered. Please sign in.')
-        users[username] = {'password': password, 'role': 'user', 'email': email, 'phone': '', 'servers': [],
-                           'vps_only': True, 'oauth': 'password'}
-        save_users(users)
-        session['user'] = username; session['role'] = 'user'; session.pop('current_server_id', None)
-        try:
-            send_telegram_notification(f"👤 <b>New VPS customer</b>\n{username} · {email}")
-        except Exception:
-            pass
-        return redirect('/vps/panel')
-    return render_template('vps_signup.html', error=None)
-
-@app.route('/vps/panel')
-def vps_panel():
-    if not session.get('user'):
-        return redirect('/login')
-    mine = [_vps_public(o) for o in load_vps_orders() if o.get('user') == session.get('user')][::-1]
-    return render_template('vps_panel.html', items=mine, vps_only=bool((load_users().get(session['user']) or {}).get('vps_only')))
-
-# ============================================
-# VPS WORKSPACE: files + deploy + terminal (per active VPS)
-# ============================================
-import shlex
-
-_TERM_TIMEOUT = 60
-_TERM_MAX_OUT = 20000
-
-def _ws_root(sid):
-    return os.path.realpath(get_server_dir(sid))
-
-def _ws_resolve(root, cwd, p):
-    """Resolve a user path inside the workspace ('/' = workspace root). None if it escapes."""
-    p = (p or '').replace('\\', '/')
-    base = root if p.startswith('/') else os.path.join(root, cwd or '')
-    full = os.path.realpath(os.path.join(base, p.lstrip('/')))
-    if full == root or full.startswith(root + os.sep):
-        return full
-    return None
-
-def _ws_vpath(root, full):
-    rel = os.path.relpath(full, root)
-    return '/' if rel == '.' else '/' + rel.replace(os.sep, '/')
-
-def _term_env(root):
-    env = {'PATH': os.environ.get('PATH', ''), 'HOME': root, 'LANG': 'C.UTF-8', 'PYTHONUNBUFFERED': '1',
-           'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONPATH': os.path.join(root, '.pylibs'), 'PORT': '8080'}
-    if os.name == 'nt':
-        env['SYSTEMROOT'] = os.environ.get('SYSTEMROOT', '')
-    return env
-
-def _term_limits():
-    try:
-        import resource
-        resource.setrlimit(resource.RLIMIT_CPU, (_TERM_TIMEOUT, _TERM_TIMEOUT))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (512 * 1024 * 1024, 512 * 1024 * 1024))
-    except Exception:
-        pass
-
-def _term_run(argv, cwd, root):
-    try:
-        kw = {'preexec_fn': _term_limits} if os.name != 'nt' else {}
-        r = subprocess.run(argv, cwd=cwd, env=_term_env(root), capture_output=True, text=True,
-                           timeout=_TERM_TIMEOUT, **kw)
-        return (r.stdout or '') + (r.stderr or '')
-    except subprocess.TimeoutExpired:
-        return f'Command timed out after {_TERM_TIMEOUT}s. For long-running apps use the Run button.'
-    except FileNotFoundError:
-        return f'{argv[0]}: runtime is not installed on this machine'
-
-def _fmt_size(n):
-    for u in ('B', 'K', 'M', 'G'):
-        if n < 1024 or u == 'G':
-            return f'{n:.0f}{u}' if u == 'B' else f'{n:.1f}{u}'
-        n /= 1024
-
-def term_exec(sid, cwd_rel, line, who):
-    """Restricted terminal: built-in file commands + python/pip/node/npm. No shell, no escapes."""
-    root = _ws_root(sid)
-    cwd = _ws_resolve(root, '', cwd_rel) or root
-    if not os.path.isdir(cwd):
-        cwd = root
-    try:
-        argv = shlex.split(line)
-    except ValueError as e:
-        return f'parse error: {e}', cwd
-    if not argv:
-        return '', cwd
-    cmd, a = argv[0], argv[1:]
-    R = lambda p: _ws_resolve(root, _ws_vpath(root, cwd).lstrip('/'), p)
-    flags = {x for x in a if x.startswith('-') and len(x) > 1 and not x[1:].isdigit()}
-    pos = [x for x in a if x not in flags]
-    deny = 'Permission denied: path is outside your workspace'
-    try:
-        if cmd == 'help':
-            return ('Built-in: ls cd pwd cat head tail mkdir touch rm cp mv echo unzip wc grep whoami uname date clear\n'
-                    'Run:      python app.py | pip install pkg | pip install -r requirements.txt | node app.js | npm install\n'
-                    'Tip: use the Run button for long-running apps (bots, servers).'), cwd
-        if cmd == 'pwd':
-            return _ws_vpath(root, cwd), cwd
-        if cmd == 'cd':
-            t = R(pos[0] if pos else '/')
-            if t is None: return deny, cwd
-            if not os.path.isdir(t): return f'cd: {pos[0]}: No such directory', cwd
-            return '', t
-        if cmd == 'ls':
-            t = R(pos[0]) if pos else cwd
-            if t is None: return deny, cwd
-            if not os.path.exists(t): return f'ls: {pos[0]}: No such file or directory', cwd
-            items = [t] if os.path.isfile(t) else sorted(os.listdir(t), key=str.lower)
-            rows = []
-            for n in items:
-                fp = t if os.path.isfile(t) else os.path.join(t, n)
-                if n.startswith('.') and '-a' not in flags and '-la' not in flags and '-al' not in flags:
-                    continue
-                nm = os.path.basename(fp) + ('/' if os.path.isdir(fp) else '')
-                if '-l' in flags or '-la' in flags or '-al' in flags:
-                    st = os.stat(fp)
-                    rows.append(f"{_fmt_size(st.st_size):>8}  {datetime.fromtimestamp(st.st_mtime).strftime('%b %d %H:%M')}  {nm}")
-                else:
-                    rows.append(nm)
-            return ('\n'.join(rows) if '-l' in flags or '-la' in flags or '-al' in flags else '  '.join(rows)), cwd
-        if cmd in ('cat', 'head', 'tail', 'wc'):
-            n = 10
-            if '-n' in a:
-                try:
-                    n = int(a[a.index('-n') + 1]); pos = [x for x in pos if x != str(n)]
-                except Exception:
-                    pass
-            out = []
-            for pth in pos:
-                t = R(pth)
-                if t is None: return deny, cwd
-                if not os.path.isfile(t): return f'{cmd}: {pth}: No such file', cwd
-                with open(t, 'r', encoding='utf-8', errors='replace') as f:
-                    txt = f.read(2_000_000)
-                if cmd == 'cat': out.append(txt)
-                elif cmd == 'head': out.append('\n'.join(txt.splitlines()[:n]))
-                elif cmd == 'tail': out.append('\n'.join(txt.splitlines()[-n:]))
-                else: out.append(f'{len(txt.splitlines())} lines  {len(txt.split())} words  {len(txt.encode())} bytes  {pth}')
-            return '\n'.join(out), cwd
-        if cmd == 'grep':
-            if len(pos) < 2: return 'usage: grep PATTERN FILE', cwd
-            t = R(pos[1])
-            if t is None: return deny, cwd
-            if not os.path.isfile(t): return f'grep: {pos[1]}: No such file', cwd
-            with open(t, 'r', encoding='utf-8', errors='replace') as f:
-                return '\n'.join(f'{i}: {l}' for i, l in enumerate(f.read(2_000_000).splitlines(), 1) if pos[0].lower() in l.lower()), cwd
-        if cmd == 'mkdir':
-            for pth in pos:
-                t = R(pth)
-                if t is None: return deny, cwd
-                os.makedirs(t, exist_ok=True)
-            return '', cwd
-        if cmd == 'touch':
-            for pth in pos:
-                t = R(pth)
-                if t is None: return deny, cwd
-                os.makedirs(os.path.dirname(t), exist_ok=True)
-                open(t, 'a').close()
-            return '', cwd
-        if cmd == 'rm':
-            for pth in pos:
-                t = R(pth)
-                if t is None: return deny, cwd
-                if t == root: return 'rm: refusing to remove the workspace root', cwd
-                if os.path.isdir(t):
-                    if not ({'-r', '-rf', '-fr', '-R'} & flags): return f'rm: {pth}: is a directory (use -r)', cwd
-                    shutil.rmtree(t)
-                elif os.path.exists(t): os.remove(t)
-                elif '-f' not in flags and '-rf' not in flags: return f'rm: {pth}: No such file', cwd
-            return '', cwd
-        if cmd in ('cp', 'mv'):
-            if len(pos) != 2: return f'usage: {cmd} SRC DST', cwd
-            s_, d_ = R(pos[0]), R(pos[1])
-            if s_ is None or d_ is None: return deny, cwd
-            if not os.path.exists(s_): return f'{cmd}: {pos[0]}: No such file', cwd
-            if os.path.isdir(d_): d_ = os.path.join(d_, os.path.basename(s_))
-            if cmd == 'mv': shutil.move(s_, d_)
-            elif os.path.isdir(s_): shutil.copytree(s_, d_)
-            else: shutil.copy2(s_, d_)
-            return '', cwd
-        if cmd == 'echo':
-            return ' '.join(a), cwd
-        if cmd == 'unzip':
-            t = R(pos[0]) if pos else None
-            if t is None: return 'usage: unzip FILE.zip', cwd
-            if not zipfile.is_zipfile(t): return f'unzip: {pos[0]}: not a zip file', cwd
-            safe_extract_zip(t, os.path.dirname(t)); return 'Extracted.', cwd
-        if cmd == 'whoami':
-            return who, cwd
-        if cmd == 'uname':
-            return 'AMOR-VPS 1.0 (workspace)', cwd
-        if cmd == 'date':
-            return datetime.now().strftime('%a %b %d %H:%M:%S %Y'), cwd
-        if cmd in ('python', 'python3', 'py'):
-            if '--version' in a or '-V' in a:
-                return f'Python {sys.version.split()[0]}', cwd
-            if a[:2] == ['-m', 'pip']:
-                return term_exec(sid, cwd_rel, 'pip ' + ' '.join(shlex.quote(x) for x in a[2:]), who)
-            if not pos:
-                return 'usage: python SCRIPT.py [args]', cwd
-            t = R(pos[0])
-            if t is None: return deny, cwd
-            if not os.path.isfile(t): return f'python: can\'t open file {pos[0]}', cwd
-            return _term_run([sys.executable, t] + pos[1:], cwd, root), cwd
-        if cmd in ('pip', 'pip3'):
-            if not pos or pos[0] not in ('install', 'list', 'show', 'freeze'):
-                return 'supported: pip install PKG | pip install -r FILE | pip list', cwd
-            if pos[0] == 'install':
-                args = [sys.executable, '-m', 'pip', 'install', '--target', os.path.join(root, '.pylibs'),
-                        '--disable-pip-version-check', '--no-input']
-                rest = a[1:] if a and a[0] == 'install' else pos[1:]
-                if '-r' in rest:
-                    i = rest.index('-r'); t = R(rest[i + 1]) if i + 1 < len(rest) else None
-                    if t is None or not os.path.isfile(t): return 'pip: requirements file not found', cwd
-                    rest = rest[:i] + ['-r', t] + rest[i + 2:]
-                if any(x.startswith('--target') or x.startswith('--prefix') or x.startswith('--root') for x in rest):
-                    return 'pip: that option is not allowed here', cwd
-                return _term_run(args + rest, cwd, root), cwd
-            return _term_run([sys.executable, '-m', 'pip', pos[0], '--path', os.path.join(root, '.pylibs')], cwd, root), cwd
-        if cmd in ('node', 'npm'):
-            exe = shutil.which(cmd)
-            if not exe: return f'{cmd}: not installed on this machine', cwd
-            if cmd == 'node':
-                if not pos: return 'usage: node SCRIPT.js', cwd
-                t = R(pos[0])
-                if t is None: return deny, cwd
-                if not os.path.isfile(t): return f'node: cannot find {pos[0]}', cwd
-                return _term_run([exe, t] + pos[1:], cwd, root), cwd
-            if not pos or pos[0] not in ('install', 'i', 'run', 'start', 'ls', 'init'):
-                return 'supported: npm install | npm run NAME | npm start | npm init -y', cwd
-            return _term_run([exe] + a, cwd, root), cwd
-    except Exception as e:
-        return f'{cmd}: {e}', cwd
-    return f'{cmd}: command not found. Type help.', cwd
-
-def ensure_vps_workspace(order, base_url):
-    """Each active VPS gets a private workspace (a managed server record with kind=vps)."""
-    users = load_users()
-    uname = order.get('user')
-    ud = users.get(uname)
-    if not ud:
-        return None
-    servers = ud.setdefault('servers', [])
-    sid = order.get('workspace')
-    if sid and any(isinstance(s, dict) and s.get('server_id') == sid for s in servers):
-        return sid
-    sid = 'v' + uuid.uuid4().hex[:7]
-    create_default_files(get_server_dir(sid))
-    servers.append({
-        'server_id': sid, 'kind': 'vps', 'vps_id': order['id'], 'type': 'python',
-        'ram': f"{order.get('ram', 1)}GB", 'disk': f"{order.get('disk', 10)}GB",
-        'status': 'stopped', 'pid': None, 'created': str(datetime.now()), 'expiry': '',
-        'main_file': 'main.py', 'requirements_file': 'requirements.txt', 'cpu_limit': 80,
-        'rate_limit_exceeded': False, 'stopped_by_user': False, 'port': allocate_port(users),
-        'public_url': base_url.rstrip('/') + f'/s/{sid}/'})
-    save_users(users)
-    orders = load_vps_orders()
-    for o in orders:
-        if o.get('id') == order['id']:
-            o['workspace'] = sid
-    save_vps_orders(orders)
-    order['workspace'] = sid
-    return sid
-
-def _vps_order_for(oid):
-    if not session.get('user') or session.get('role') != 'user':
-        return None
-    o = next((x for x in load_vps_orders() if x.get('id') == oid), None)
-    if not o or o.get('user') != session['user'] or o.get('status') != 'Active':
-        return None
-    return o
-
-@app.route('/vps/workspace/<oid>')
-def vps_workspace(oid):
-    if not session.get('user'):
-        return redirect('/login')
-    o = _vps_order_for(oid)
-    if not o:
-        return redirect('/vps/panel')
-    sid = ensure_vps_workspace(o, request.host_url)
-    if not sid:
-        return redirect('/vps/panel')
-    session['current_server_id'] = sid
-    return render_template('vps_workspace.html', o=_vps_public(o), sid=sid, username=session['user'])
-
-@app.route('/api/vps/<oid>/term', methods=['POST'])
-def api_vps_term(oid):
-    o = _vps_order_for(oid)
-    if not o or not o.get('workspace'):
-        return jsonify({'ok': False, 'out': 'Unauthorized'}), 403
-    d = request.get_json(silent=True) or {}
-    line = str(d.get('cmd', ''))[:600]
-    out, cwd = term_exec(o['workspace'], str(d.get('cwd', '')), line, session['user'])
-    root = _ws_root(o['workspace'])
-    if len(out) > _TERM_MAX_OUT:
-        out = out[:_TERM_MAX_OUT] + '\n… output truncated'
-    return jsonify({'ok': True, 'out': out, 'cwd': _ws_vpath(root, cwd)})
-
-_VPS_LOGIN_SEEN = {}
-
-def notify_vps_login(uname, udata):
-    """Telegram alert to the owner when a VPS customer signs in (username/email/IP only, never the password)."""
-    has_vps = udata.get('vps_only') or any(o.get('user') == uname for o in load_vps_orders())
-    if not has_vps:
-        return
-    now = time.time()
-    if now - _VPS_LOGIN_SEEN.get(uname, 0) < 600:
-        return
-    _VPS_LOGIN_SEEN[uname] = now
-    ip = (request.headers.get('X-Forwarded-For', request.remote_addr or '?')).split(',')[0].strip()
-    try:
-        send_telegram_notification(f"🔐 <b>VPS customer login</b>\n👤 {uname}\n📧 {udata.get('email') or '—'}\n🌐 {ip}\n🕒 {datetime.now().strftime('%Y-%m-%d %H:%M')}")
-    except Exception:
-        pass
-
 
 # ============================================
 # ASSISTANT (any OpenAI-compatible chat API, configured via environment)
 # ============================================
-AI_API_URL = (os.environ.get('AI_API_URL') or '').rstrip('/')   # e.g. https://api.openai.com/v1
-AI_API_KEY = os.environ.get('AI_API_KEY', '')
-AI_MODEL = os.environ.get('AI_MODEL', 'gpt-4o-mini')
+AI_API_URL, AI_API_KEY, AI_MODEL = assistant.OPENAI_BASE, assistant.OPENAI_API_KEY, assistant.MODEL
 AI_DAILY_LIMIT = int(os.environ.get('AI_DAILY_LIMIT', '30'))
 AI_USAGE_FILE = 'assistant_usage.json'
-AI_SYSTEM = ("You are the built-in technical assistant of AMOR HOSTING. Help customers deploy websites and bots, "
-             "configure Linux VPS servers, fix errors in their code and logs. Be concise and practical, use short "
-             "code blocks when useful, and answer in the same language as the user.")
-
 def _ai_usage_take(user, limit):
     today = datetime.now().strftime('%Y-%m-%d')
     try:
@@ -2947,8 +2460,6 @@ def assistant_page():
 def api_assistant_chat():
     if not session.get('user'):
         return jsonify({'ok': False, 'error': 'Please sign in'}), 401
-    if not (AI_API_URL and AI_API_KEY):
-        return jsonify({'ok': False, 'error': 'The assistant is not configured yet.'}), 503
     d = request.get_json(silent=True) or {}
     msgs = []
     for m in (d.get('messages') or [])[-12:]:
@@ -2956,6 +2467,11 @@ def api_assistant_chat():
             msgs.append({'role': m['role'], 'content': m['content'][:4000]})
     if not msgs or msgs[-1]['role'] != 'user':
         return jsonify({'ok': False, 'error': 'Empty message'}), 400
+    fixed = assistant.developer_answer(msgs[-1]['content'])
+    if fixed:
+        return jsonify({'ok': True, 'reply': fixed, 'left': -1})
+    if not (AI_API_URL and AI_API_KEY):
+        return jsonify({'ok': False, 'error': 'The assistant is not configured yet.'}), 503
     limit = 0 if is_admin_session() else AI_DAILY_LIMIT
     ok, left = _ai_usage_take(session['user'], limit)
     if not ok:
@@ -2963,7 +2479,7 @@ def api_assistant_chat():
     try:
         r = requests.post(f'{AI_API_URL}/chat/completions', timeout=90,
                           headers={'Authorization': f'Bearer {AI_API_KEY}', 'Content-Type': 'application/json'},
-                          json={'model': AI_MODEL, 'max_tokens': 1200, 'messages': [{'role': 'system', 'content': AI_SYSTEM}] + msgs})
+                          json={'model': AI_MODEL, 'max_tokens': 1200, 'messages': [{'role': 'system', 'content': assistant.persona()}] + msgs})
         r.raise_for_status()
         text = r.json()['choices'][0]['message']['content']
     except Exception as e:
@@ -3018,12 +2534,8 @@ def start_telegram_polling():
     _TG_POLLING_STARTED = True
     threading.Thread(target=telegram_polling_loop, daemon=True).start()
 
-def _host_admin_ok(u, p):
-    return u in ('AMOR', 'admin') and bool(p) and p == load_users().get('admin', {}).get('password', '')
-
-vps_module.init(app, notify=send_telegram_notification, rate=check_login_rate,
-                load_users=load_users, save_users=save_users, host_admin_ok=_host_admin_ok)
-assistant.init(app, vps_module.get_plans, vps_module.get_cfg)
+assistant.init(app)
+ai_detect.init(app, require_server_access, get_server_dir, _update_server, get_server_by_id, start_server, stop_bot_process)
 
 if __name__ == '__main__':
     _PORT = int(os.environ.get("PORT") or os.environ.get("SERVER_PORT") or 26160)
