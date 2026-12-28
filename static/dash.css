@@ -1,0 +1,51 @@
+body.dash,body.adm{font-size:15px}
+body.dash header,body.adm header{background:#070b14cc!important;backdrop-filter:blur(16px);border-color:#cfe4ff22!important}
+.dash [class*="bg-[#0f121a]"],.adm [class*="bg-[#0f121a]"],.dash .console-wrap,.dash .stat-card,.dash .profile-card{background:#0a101ccc!important;border:1px solid #cfe4ff26!important;border-radius:22px!important;box-shadow:inset 0 1px 0 #ffffff26,0 18px 40px #0007!important;backdrop-filter:blur(16px);transform:none!important}
+.dash input:not([type=checkbox]):not([type=file]),.adm input:not([type=checkbox]),.adm select,.adm textarea,.dash select{background:#ffffff0d!important;border:1px solid #cfe4ff33!important;border-radius:14px!important;min-height:44px}
+.dash input:focus,.adm input:focus,.adm select:focus{border-color:#dcebff!important;outline:none}
+.adm select option{background:#0a101c}
+.dash [class*="text-blue-400"],.adm [class*="text-blue-400"]{color:#bcd7ff!important}
+html body #act button:nth-child(1){background:#10b981cc!important}
+html body #act button:nth-child(2){background:#ef4444cc!important}
+html body #act button:nth-child(3){background:#f59e0bcc!important}
+html body.adm table button[class*="red"],html body.dash button.danger{background:#ef444466!important}
+#tabs{gap:6px!important;border:0!important}
+#tabs button{display:flex;align-items:center;gap:10px;border:0!important;border-radius:14px;padding:12px 14px!important;color:#9fb2cc;background:none}
+#tabs button i{margin:0!important}
+#tabs button.tab-active{background:linear-gradient(180deg,#fff,#c3d8f0);color:#0a1220;font-weight:700}
+.side{display:flex;gap:6px}
+.side a{display:flex;align-items:center;gap:10px;padding:12px 14px;border-radius:14px;color:#c6d5ea;text-decoration:none;white-space:nowrap}
+.side a.on{background:linear-gradient(180deg,#fff,#c3d8f0);color:#0a1220;font-weight:700}
+.adm [id^="s-"]{scroll-margin-top:90px}
+/* PC */
+@media (min-width:1000px){
+ body.dash main,body.adm>.container{max-width:none!important;margin:0!important;padding:24px 32px 40px 262px!important}
+ #tabs,.side{position:fixed;left:18px;top:96px;width:210px;flex-direction:column;padding:12px;margin:0!important;border-radius:22px;background:#0a101ccc;box-shadow:inset 0 1px 0 #ffffff26;border:1px solid #cfe4ff26!important;z-index:15;backdrop-filter:blur(16px);overflow:visible}
+ .dash .console-box{height:calc(100vh - 420px);min-height:340px}
+}
+/* phone */
+@media (max-width:999px){
+ body.dash,body.adm{padding-bottom:86px}
+ #tabs,.side{position:fixed;left:8px;right:8px;bottom:calc(8px + env(safe-area-inset-bottom,0px));z-index:40;margin:0!important;padding:6px;justify-content:space-between;background:#0a101cf2;border:1px solid #cfe4ff33!important;border-radius:22px;backdrop-filter:blur(18px)}
+ #tabs button,.side a{flex:1;min-width:0;flex-direction:column;gap:4px;padding:8px 2px!important;font-size:10px}
+ #tabs button i,.side a i{font-size:18px}
+ #act{width:100%;display:grid!important;grid-template-columns:repeat(4,1fr)}
+ html body #act button{padding:0!important;min-width:0;font-size:11px}
+ .dash .grid.grid-cols-2{grid-template-columns:repeat(3,1fr)}
+ .dash .console-box{height:46vh}
+ .adm>.container{padding:12px!important}
+ .adm table,.adm tbody,.adm tr,.adm td{display:block;width:100%}
+ .adm thead{display:none}
+ .adm tr{margin:0 0 12px;border:1px solid #cfe4ff2e;border-radius:18px;padding:8px;background:#ffffff08}
+ .adm td{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px!important;text-align:start!important}
+ .adm td::before{content:attr(data-label);color:#8fa3c0;font-size:12px;flex:none}
+ .adm #toastContainer{bottom:90px}
+}
+.dash *,.adm *{box-sizing:border-box}body.dash,body.adm{overflow-x:hidden}
+.ai-card{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:18px;margin-bottom:14px;border-radius:24px;border:1px solid #cfe4ff55;background:linear-gradient(135deg,#1a2a48e6,#0a101ce6);box-shadow:inset 0 1px 0 #ffffff40,0 0 40px #9fc3f022;direction:rtl}
+.ai-card>div:first-child{flex:1 1 220px}.ai-card b{font-size:18px}.ai-card p{margin:4px 0;color:#c3d4ec;font-size:13px}
+.ai-out{width:100%;display:flex;flex-wrap:wrap;gap:8px;word-break:break-all}.ai-out:empty{display:none}.ai-out p{width:100%}
+.ai-card .gbtn{padding:4px 14px!important}.ai-out .alt{opacity:.75;font-size:12px}
+.dash .dropdown>button{background:transparent;border:0;color:#cfe4ff;font-size:18px;cursor:pointer}
+.dash .dropdown>button:empty,.dash .dropdown>button>i{font-style:normal}
+@media (max-width:999px){body.dash .as-fab{bottom:92px;width:52px;height:52px}}
