@@ -207,6 +207,7 @@
                     <button onclick="createFile()" class="toolbar-btn"><i class="fas fa-file"></i> File</button>
                 </div>
             </div>
+            <div id="drop" class="drop"><i class="fas fa-cloud-upload-alt"></i> <span id="dropText">اسحب الملفات هنا أو دوس للاختيار</span><progress id="dropBar" max="1" value="0" hidden></progress></div>
             <div class="bg-[#0f121a] rounded-2xl border border-[#1a1f2e] overflow-hidden">
                 <div id="fileList"><div class="p-8 text-center text-gray-500">Loading...</div></div>
             </div>
@@ -579,24 +580,38 @@
         document.addEventListener('keydown',e=>{if(e.key==='Escape')closeSheet();});
         const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
         const jsq=s=>esc(String(s).replace(/\\/g,'\\\\').replace(/'/g,"\\'"));
-        async function uploadFile(){
-            const input=document.getElementById('fileInput'),files=[...input.files];if(!files.length)return;
-            const big=files.find(f=>f.size>MAX_FILE_SIZE);if(big){showToast(big.name+' Larger than 1GB','error');return;}
-            const folder=currentFolder;let done=0;
-            try{
-                while(done<files.length){
-                    const fd=new FormData();let n=0,size=0;
-                    while(done+n<files.length&&n<100&&(n===0||size+files[done+n].size<MAX_FILE_SIZE)){const f=files[done+n];size+=f.size;fd.append('file',f);n++;}
-                    if(folder)fd.append('folder',folder);
-                    showToast(`Uploading ${done+n} / ${files.length}`,'info',2000);
-                    const r=await fetch(`/api/upload/${currentServerId}`,{method:'POST',body:fd});
-                    if(!r.ok)throw new Error();
-                    done+=n;
-                }
-                showToast('Uploaded!','success');
-            }catch(e){showToast(`Upload failed after ${done} files`,'error');}
-            input.value='';loadFileList(folder);
+        function sendFile(file,folder,onProgress){
+            return new Promise((ok,no)=>{
+                const fd=new FormData(),x=new XMLHttpRequest();
+                fd.append('file',file);if(folder)fd.append('folder',folder);
+                x.open('POST','/api/upload/'+currentServerId);
+                x.upload.onprogress=e=>e.lengthComputable&&onProgress(e.loaded/e.total);
+                x.onload=()=>{if(x.status===200)return ok();let m='HTTP '+x.status;try{m=JSON.parse(x.responseText).error||m}catch(_){}no(new Error(x.status===413?'الملف أكبر من المسموح في السيرفر':m))};
+                x.onerror=()=>no(new Error('الاتصال اتقطع'));
+                x.send(fd);
+            });
         }
+        async function uploadList(files){
+            const text=document.getElementById('dropText'),bar=document.getElementById('dropBar'),folder=currentFolder,bad=[];
+            bar.hidden=false;
+            for(let i=0;i<files.length;i++){
+                const f=files[i];text.textContent=`${i+1} / ${files.length} — ${f.name}`;bar.value=i/files.length;
+                try{if(f.size>MAX_FILE_SIZE)throw new Error('أكبر من 1GB');await sendFile(f,folder,p=>bar.value=(i+p)/files.length);}
+                catch(e){bad.push(f.name+': '+e.message);}
+            }
+            bar.hidden=true;
+            text.textContent=bad.length?'فشل رفع '+bad.join(' | '):'اسحب الملفات هنا أو دوس للاختيار';
+            showToast(`اترفع ${files.length-bad.length} من ${files.length}`,bad.length?'error':'success');
+            loadFileList(folder);loadDeployFiles();
+        }
+        async function uploadFile(){const i=document.getElementById('fileInput'),f=[...i.files];if(f.length)await uploadList(f);i.value='';}
+        document.addEventListener('DOMContentLoaded',()=>{
+            const d=document.getElementById('drop');if(!d)return;
+            d.onclick=()=>document.getElementById('fileInput').click();
+            d.ondragover=e=>{e.preventDefault();d.classList.add('over')};
+            d.ondragleave=()=>d.classList.remove('over');
+            d.ondrop=e=>{e.preventDefault();d.classList.remove('over');uploadList([...e.dataTransfer.files])};
+        });
         function createFolder(){const n=prompt('Folder name:');if(n){const p=currentFolder?currentFolder+'/'+n:n;fetch(`/api/create_folder/${currentServerId}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({foldername:p})}).then(()=>loadFileList(currentFolder));}}
         function createFile(){const n=prompt('File name:','main.py');if(n){const p=currentFolder?currentFolder+'/'+n:n;fetch(`/api/file/${currentServerId}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:p,content:''})}).then(()=>loadFileList(currentFolder));}}
         function unzipFile(name){const p=currentFolder?currentFolder+'/'+name:name;showToast('Extracting...','info',0);fetch(`/api/unzip/${currentServerId}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:p})}).then(r=>r.json()).then(d=>{if(d.status==='success'){showToast('Done!','success');loadFileList(currentFolder);}else showToast(d.msg||'Failed','error');});}

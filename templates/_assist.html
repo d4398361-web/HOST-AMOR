@@ -29,8 +29,8 @@
   <div class="as-h"><span class="d"></span><span>AMOR AI<small>مساعدك في الاستضافة</small></span><button id="asClose" aria-label="Close">&times;</button></div>
   <div class="as-m" id="asMsgs"><div class="as-b bot">أهلاً 👋 أقدر أساعدك ترفع موقعك وتحل الأخطاء.</div></div>
   <div class="as-n" id="asNote"></div>
-  <div class="as-chips"><button type="button" class="as-chip">إزاي أرفع موقعي؟</button><button type="button" class="as-chip">المشروع مش بيشتغل</button><button type="button" class="as-chip">إيه الملف الرئيسي؟</button></div>
-  <form class="as-f" id="asForm"><input id="asIn" autocomplete="off" placeholder="Ask about hosting, deployments…"><button id="asSend" type="submit">Send</button></form>
+  <div class="as-chips"><button type="button" class="as-chip">افحص مشروعي وحل الأخطاء</button><button type="button" class="as-chip">المشروع مش بيشتغل</button><button type="button" class="as-chip">إيه الملف الرئيسي؟</button></div>
+  <form class="as-f" id="asForm"><textarea id="asIn" rows="1" placeholder="اكتب المشكلة أو الصق الكود…" style="flex:1;min-width:0;resize:none;max-height:110px;background:#050314b3;border:1px solid #8b5cf640;border-radius:12px;padding:11px 13px;color:#fff;font:inherit"></textarea><button id="asSend" type="submit">Send</button></form>
 </div>
 <script>
 (function(){
@@ -40,16 +40,26 @@
   document.querySelectorAll('.as-chip').forEach(function(b){b.onclick=function(){$('asIn').value=b.textContent;$('asForm').requestSubmit()}});
   $('asClose').onclick=function(){$('asBox').classList.remove('open')};
   function esc(s){return s.replace(/[&<>]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;'}[c]})}
-  function fmt(s){return esc(s).replace(/`([^`]+)`/g,'<code>$1</code>')}
+  var codes=[];
+  function txt(s){return esc(s).replace(/`([^`]+)`/g,'<code>$1</code>')}
+  function fmt(s){codes=[];return s.split('```').map(function(p,i){
+    if(!(i%2))return txt(p);
+    var nl=p.indexOf('\n'),path=(p.slice(0,nl).trim().split(/\s+/)[1]||''),code=p.slice(nl+1),k=codes.push({path:path,code:code})-1;
+    return '<div style="direction:ltr;text-align:left;background:#0006;border-radius:10px;margin:6px 0"><pre style="overflow-x:auto;padding:10px;margin:0;white-space:pre;font-size:.75rem">'+esc(code)+'</pre><button type="button" class="toolbar-btn" data-copy="'+k+'">نسخ</button>'+(path&&typeof currentServerId!=='undefined'&&currentServerId?' <button type="button" class="toolbar-btn success" data-save="'+k+'">حفظ '+esc(path).replace(/"/g,'')+'</button>':'')+'</div>'}).join('')}
+  function wire(el){var list=codes.slice();el.querySelectorAll('[data-copy]').forEach(function(b){b.onclick=function(){navigator.clipboard.writeText(list[b.dataset.copy].code);b.textContent='اتنسخ'}});
+    el.querySelectorAll('[data-save]').forEach(function(b){b.onclick=async function(){var c=list[b.dataset.save];
+      if(!confirm('هيتم استبدال '+c.path+' لو موجود. تحفظ؟'))return;
+      var r=await fetch('/api/file/'+currentServerId,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:c.path,content:c.code})});
+      b.textContent=r.ok?'اتحفظ ✓ دوس Run':'فشل الحفظ';if(r.ok&&window.loadFileList)loadFileList(currentFolder)}})}
   function add(cls,txt){var d=document.createElement('div');d.className='as-b '+cls;d.innerHTML=fmt(txt);$('asMsgs').appendChild(d);$('asMsgs').scrollTop=1e9;return d}
   var cid='c'+Math.random().toString(36).slice(2,12);
   $('asForm').onsubmit=async function(e){
     e.preventDefault(); if(busy)return; var q=$('asIn').value.trim(); if(!q)return;
     $('asIn').value=''; add('me',q); busy=true; $('asSend').disabled=true; var w=add('bot','…'),acc='';
     try{
-      var r=await fetch('/api/assistant/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:q,chat_id:cid})});
+      var r=await fetch('/api/assistant/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:q,chat_id:cid,server_id:typeof currentServerId!=='undefined'?currentServerId:null})});
       if(!r.ok){var j=await r.json();w.textContent=j.error||'Error';}
-      else{var rd=r.body.getReader(),dc=new TextDecoder();for(;;){var x=await rd.read();if(x.done)break;acc+=dc.decode(x.value,{stream:true});w.innerHTML=fmt(acc);$('asMsgs').scrollTop=1e9;}}
+      else{var rd=r.body.getReader(),dc=new TextDecoder();for(;;){var x=await rd.read();if(x.done)break;acc+=dc.decode(x.value,{stream:true});w.innerHTML=fmt(acc);$('asMsgs').scrollTop=1e9;}wire(w);}
     }catch(err){w.textContent='Connection error';}
     busy=false;$('asSend').disabled=false;$('asMsgs').scrollTop=1e9;
   };
